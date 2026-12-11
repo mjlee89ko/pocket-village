@@ -1000,12 +1000,102 @@ setInterval(()=>{
   if(any){ renderTop(); renderBuildings(); }
 }, 1000);
 
+/* ================= auto-save (IndexedDB, this browser only) ================= */
+const SAVE_DB = "pocket-village-save", SAVE_KEY = "village";
+const OFFLINE_CAP_SECS = 8 * 3600;
+let saveDbP = null;
+function openSaveDb(){
+  if(saveDbP) return saveDbP;
+  saveDbP = new Promise((resolve, reject)=>{
+    if(!("indexedDB" in window)){ reject(new Error("no indexedDB")); return; }
+    const req = indexedDB.open(SAVE_DB, 1);
+    req.onupgradeneeded = ()=>{ const db = req.result; if(!db.objectStoreNames.contains("kv")) db.createObjectStore("kv"); };
+    req.onsuccess = ()=> resolve(req.result);
+    req.onerror = ()=> reject(req.error);
+  });
+  return saveDbP;
+}
+async function idbPut(key, val){
+  const db = await openSaveDb();
+  return new Promise((res, rej)=>{
+    const tx = db.transaction("kv", "readwrite");
+    tx.objectStore("kv").put(val, key);
+    tx.oncomplete = ()=> res(); tx.onerror = ()=> rej(tx.error); tx.onabort = ()=> rej(tx.error);
+  });
+}
+async function idbGet(key){
+  const db = await openSaveDb();
+  return new Promise((res, rej)=>{
+    const r = db.transaction("kv", "readonly").objectStore("kv").get(key);
+    r.onsuccess = ()=> res(r.result); r.onerror = ()=> rej(r.error);
+  });
+}
+function snapshot(withFiles){
+  return {
+    v: 1, savedAt: Date.now(), uid,
+    res: { ...state.res }, levels: { ...state.levels },
+    growth: state.growth, mixes: state.mixes, uploads: state.uploads, lastStage: state.lastStage,
+    collection: state.collection,
+    files: withFiles ? state.files.map(f => ({ id:f.id, name:f.name, size:f.size, kind:f.kind, y:f.y, blob:f.file })) : null
+  };
+}
+let saveReady = false, saving = false, saveQueued = false, filesTooBig = false;
+async function saveGame(){
+  if(!saveReady) return;
+  if(saving){ saveQueued = true; return; }
+  saving = true;
+  try{
+    await idbPut(SAVE_KEY, snapshot(!filesTooBig));
+  }catch(e){
+    // storage full: keep the village, skip the uploaded files
+    if(!filesTooBig){ filesTooBig = true; try{ await idbPut(SAVE_KEY, snapshot(false)); }catch(e2){} }
+  }
+  saving = false;
+  if(saveQueued){ saveQueued = false; saveGame(); }
+}
+async function loadGame(){
+  let s = null;
+  try{ s = await idbGet(SAVE_KEY); }catch(e){ return null; }
+  if(!s || s.v !== 1) return null;
+  Object.keys(state.res).forEach(k => { if(typeof s.res?.[k] === "number") state.res[k] = s.res[k]; });
+  Object.keys(state.levels).forEach(k => { if(typeof s.levels?.[k] === "number") state.levels[k] = s.levels[k]; });
+  state.growth = s.growth || 0; state.mixes = s.mixes || 0; state.uploads = s.uploads || 0; state.lastStage = s.lastStage || 0;
+  state.collection = Array.isArray(s.collection) ? s.collection : [];
+  if(Array.isArray(s.files)){
+    state.files = s.files.filter(f => f.blob).map(f => ({
+      id: f.id, file: f.blob, name: f.name, size: f.size, kind: f.kind, y: f.y,
+      url: (f.blob.type || "").startsWith("image/") ? URL.createObjectURL(f.blob) : null
+    }));
+  }
+  uid = Math.max(uid, s.uid || 0, ...state.files.map(f=>f.id), ...state.collection.map(c=>c.id||0));
+  // idle earnings while away (up to 8 hours)
+  const away = Math.min(OFFLINE_CAP_SECS, Math.max(0, (Date.now() - (s.savedAt || Date.now())) / 1000));
+  const r = rates(), earned = {};
+  Object.keys(r).forEach(k => { if(r[k] > 0 && away > 5){ earned[k] = r[k] * away; state.res[k] += earned[k]; } });
+  return { away, earned };
+}
+
 /* ================= init ================= */
 function renderAll(){ renderTop(); renderStage(); renderSceneSlots(); renderBuildings(); renderFiles(); renderAiStatus(); }
 renderFlowers();
 renderAll();
 spawnResidents();
 requestAnimationFrame(animate);
+loadGame().then(info => {
+  saveReady = true;
+  renderAll(); renderCollection(); spawnResidents();
+  if(info){
+    const parts = Object.keys(info.earned).map(k => RES[k].name + " +" + fmt(info.earned[k]));
+    const mins = Math.floor(info.away / 60);
+    toast(parts.length && mins >= 1
+      ? "다시 오셨네요! " + (mins >= 60 ? Math.floor(mins/60) + "시간 " : "") + (mins % 60) + "분 동안 " + parts.join(" · ")
+      : "저장된 마을을 불러왔어요");
+  }
+  saveGame();
+}).catch(() => { saveReady = true; });
+setInterval(saveGame, 5000);
+document.addEventListener("visibilitychange", () => { if(document.visibilityState === "hidden") saveGame(); });
+window.addEventListener("pagehide", saveGame);
 </script>
   </body>
 </html>
